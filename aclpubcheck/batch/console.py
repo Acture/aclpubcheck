@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr
 from typing import TextIO
 
 from .model import (
@@ -24,6 +26,53 @@ def status_counts(results: tuple[PaperResult, ...]) -> str:
     return ", ".join(f"{counts[status]} {status.value}" for status in Status if counts[status])
 
 
+def print_diagnostic(line: str, stream: TextIO | None) -> None:
+    """Best-effort diagnostics: unavailable streams must not interrupt batch work."""
+    if stream is None:  # print(file=None) would redirect diagnostics to stdout
+        return
+    try:
+        print(printable(line), file=stream, flush=True)
+    except (OSError, ValueError):  # closed, unwritable, or lost during the run
+        pass
+
+
+class _DiagnosticStream:
+    """Non-owning stderr proxy; also protects flushes made by multiprocessing."""
+
+    def __init__(self, stream: TextIO | None) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        if self._stream is not None:
+            try:
+                return self._stream.write(text)
+            except (OSError, ValueError):
+                pass
+        return len(text)
+
+    def flush(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.flush()
+            except (OSError, ValueError):
+                pass
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+@contextmanager
+def diagnostic_stderr() -> Iterator[None]:
+    """Protect plain CLI work until its workers stop, then restore the caller's stream.
+
+    POSIX multiprocessing flushes sys.stderr when starting each worker, outside our
+    diagnostic prints. Keep those flushes safe even if a pipe fails during the run.
+    This scope neither opens nor closes streams, and restores stderr on errors too.
+    """
+    with redirect_stderr(_DiagnosticStream(sys.stderr)):
+        yield
+
+
 class ConsoleSink:
     """Prints one line per stage and per finished paper, with progress and a rough ETA."""
 
@@ -34,7 +83,7 @@ class ConsoleSink:
         self._started = time.monotonic()
 
     def _print(self, line: str) -> None:
-        print(printable(line), file=self._stream, flush=True)
+        print_diagnostic(line, self._stream)
 
     def __call__(self, event: Event) -> None:
         if isinstance(event, StageChanged):

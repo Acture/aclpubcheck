@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..formatchecker import CheckConfig
-from .console import ConsoleSink
+from .console import ConsoleSink, diagnostic_stderr, print_diagnostic
 from .manifest import LocalPdfProvider, ManifestError, load_papers_yml
 from .model import (
     EventSink,
@@ -167,8 +167,8 @@ async def _run_plain(job: Job, sink: EventSink) -> tuple[PaperResult, ...]:
 
     def stop() -> None:
         if not cancel.is_set():
-            print("cancelling: unfinished papers will be marked cancelled", file=sys.stderr)
             cancel.set()
+            print_diagnostic("cancelling: unfinished papers will be marked cancelled", sys.stderr)
 
     for number in signals:
         with suppress(NotImplementedError):  # no loop signal handlers on Windows
@@ -182,27 +182,32 @@ async def _run_plain(job: Job, sink: EventSink) -> tuple[PaperResult, ...]:
 
 
 def _interactive() -> bool:
-    # Textual draws on stderr
-    stderr = sys.__stderr__
-    return sys.stdin.isatty() and sys.stdout.isatty() and stderr is not None and stderr.isatty()
+    # Check redirected streams as well as Textual's original stderr.
+    try:
+        return all(
+            stream is not None and stream.isatty()
+            for stream in (sys.stdin, sys.stdout, sys.stderr, sys.__stderr__)
+        )
+    except (AttributeError, OSError, ValueError):  # absent/closed streams are not terminals
+        return False
 
 
 def run(args: argparse.Namespace, config: CheckConfig) -> int:
     """Run a batch from parsed arguments; returns the process exit code."""
     if args.num_workers < 1:
-        print("--num_workers must be at least 1", file=sys.stderr)
+        print_diagnostic("--num_workers must be at least 1", sys.stderr)
         return EXIT_USAGE
     if args.tui and _interactive() and importlib.util.find_spec("textual") is None:
-        print("--tui needs textual: pip install textual", file=sys.stderr)
+        print_diagnostic("--tui needs textual: pip install '.[tui]'", sys.stderr)
         return EXIT_USAGE
     args.output_dir = resolve_output_dir(args)
     summary = args.summary or args.output_dir / "summary.csv"
     for directory in (args.output_dir, summary.parent):
         problem = _unwritable(directory)
         if problem:
-            print(f"cannot write to {directory}: {problem}", file=sys.stderr)
+            print_diagnostic(f"cannot write to {directory}: {problem}", sys.stderr)
             return EXIT_USAGE
-    print(f"Saving reports to {args.output_dir}", file=sys.stderr)
+    print_diagnostic(f"Saving reports to {args.output_dir}", sys.stderr)
     job = make_job(args, config, summary)
     try:
         if args.tui and _interactive():
@@ -210,13 +215,14 @@ def run(args: argparse.Namespace, config: CheckConfig) -> int:
 
             results = run_tui(job, title=f"aclpubcheck: {args.papers_yml}")
         else:
-            if args.tui:
-                print("not an interactive terminal; showing plain progress", file=sys.stderr)
-            results = asyncio.run(_run_plain(job, ConsoleSink()))
+            with diagnostic_stderr():
+                if args.tui:
+                    print_diagnostic("not an interactive terminal; showing plain progress", sys.stderr)
+                results = asyncio.run(_run_plain(job, ConsoleSink()))
     except ManifestError as error:
-        print(error, file=sys.stderr)
+        print_diagnostic(str(error), sys.stderr)
         return EXIT_USAGE
-    print(f"summary: {summary}", file=sys.stderr)
+    print_diagnostic(f"summary: {summary}", sys.stderr)
     if not results:
         return EXIT_NO_PAPERS
     if any(result.status is Status.CANCELLED for result in results):

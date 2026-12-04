@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import importlib.util
 import os
 import signal
@@ -11,6 +12,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from batch_fixtures import EXPECTED, write_sample
 
@@ -26,13 +28,15 @@ from aclpubcheck.batch.model import (
     RunStarted,
     StageChanged,
     Status,
+    fan_out,
 )
 from aclpubcheck.batch.runner import RunOptions, run_batch
+from aclpubcheck.batch.summary import SummaryWriter
 
 HAS_TEXTUAL = importlib.util.find_spec("textual") is not None
 if HAS_TEXTUAL:
     from textual.pilot import Pilot
-    from textual.widgets import DataTable, Static
+    from textual.widgets import DataTable, Footer, Static
 
     from aclpubcheck.batch.tui import BatchApp, describe, row_cells
 
@@ -124,6 +128,27 @@ def text(app: BatchApp, widget_id: str) -> str:
 
 @unittest.skipUnless(HAS_TEXTUAL, "needs textual: pip install textual")
 class BatchAppTest(unittest.IsolatedAsyncioTestCase):
+    async def test_header_neutralises_title_stage_and_input_path(self) -> None:
+        unsafe = "[bold]paper\x1b]0;title\x07\r\n\t\x9b31m\u202e\u2066"
+
+        async def job(sink: EventSink, cancel: asyncio.Event) -> tuple[PaperResult, ...]:
+            sink(StageChanged(unsafe, unsafe))
+            await cancel.wait()
+            return ()
+
+        app = BatchApp(job, unsafe)
+        async with app.run_test() as pilot:
+            await until(lambda: "[bold]paper" in text(app, "header"))
+            await pilot.pause()
+            header = text(app, "header")
+            self.assertEqual(header.count("\n"), 1)  # only the UI's own line break
+            for control in ("\x1b", "\x07", "\r", "\t", "\x9b", "\u202e", "\u2066"):
+                self.assertNotIn(control, header)
+                self.assertNotIn(control, app.title)
+            self.assertIn("[bold]paper", header)  # literal, not Rich markup
+            await pilot.press("q")
+            await until(lambda: app.return_code is not None)
+
     async def test_rows_and_header_follow_the_events(self) -> None:
         job = FakeJob(
             before=[PaperResult(RECORDS[0], Status.CHECKING), FINAL[0], FINAL[1]],
@@ -192,6 +217,8 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
                 ["passed", "check_error", "violations", "warnings", "cancelled"],
             )
             self.assertNotIn("problems only", text(app, "header"))
+            await pilot.press("q")
+            await until(lambda: app.return_code is not None)
 
     async def test_detail_panel_shows_findings_and_reports(self) -> None:
         job = FakeJob(before=FINAL)
@@ -212,7 +239,7 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
                 f"report dir    {REPORT_DIR}",
                 "check.log, errors-3.json",
                 f"check log     {REPORT_DIR / 'check.log'}",
-                "/papers/3.pdf",
+                str(Path("/papers/3.pdf")),
                 f"sha256 {'ab' * 32}",
                 "source        papers.yml 3",
             ):
@@ -225,6 +252,50 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("up")
             await pilot.pause()
             self.assertIn("message       ValueError: no text", text(app, "detail"))
+            # Exit normally so timers stop before run_test unmounts the widgets.
+            await pilot.press("q")
+            await until(lambda: app.return_code is not None)
+
+    async def test_completed_views_quit_before_slow_unmount(self) -> None:
+        header_counts: list[int] = []
+        unmount_states: list[tuple[bool, int, int]] = []
+        apps: list[BatchApp] = []
+
+        class ObservedApp(BatchApp):
+            def _show_header(self) -> None:
+                header_counts.append(len(self.query("#header")))
+                super()._show_header()
+
+        class SlowFooter(Footer):
+            async def on_unmount(self) -> None:
+                app = self.app
+                apps.append(app)
+                unmount_states.append((app._exit, len(app._timers), len(app.query("#header"))))
+                # Keep the real unmount window open across the normal one-second timer.
+                await asyncio.sleep(1.25)
+                unmount_states.append((app._exit, len(app._timers), len(app.query("#header"))))
+
+        for scenario in (
+            self.test_detail_panel_shows_findings_and_reports,
+            self.test_problem_filter,
+        ):
+            with self.subTest(scenario=scenario.__name__):
+                header_counts.clear()
+                unmount_states.clear()
+                apps.clear()
+                with mock.patch(__name__ + ".BatchApp", ObservedApp), mock.patch(
+                    "aclpubcheck.batch.tui.Footer", SlowFooter
+                ):
+                    await scenario()
+                self.assertEqual(len(apps), 1)
+                app = apps[0]
+                self.assertEqual(app.return_code, 0)
+                self.assertIs(app.results, app.job.returned)
+                self.assertFalse(app.job.cancel.is_set())  # completed q is not cancellation
+                self.assertEqual(unmount_states, [(True, 0, 0), (True, 0, 0)])
+                self.assertTrue(header_counts)
+                self.assertTrue(all(count == 1 for count in header_counts))
+                self.assertFalse(app._timers)
 
     async def test_quit_cancels_and_waits_for_the_job(self) -> None:
         job = FakeJob(before=[FINAL[0]], after=[FINAL[2]])
@@ -246,6 +317,63 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
             [result.status for result in app.results or ()],
             [Status.PASSED] + [Status.CANCELLED] * 4,
         )
+
+    async def test_cancel_keys_wait_for_cleanup_even_when_repeated(self) -> None:
+        for key in ("q", "ctrl+c", "ctrl+d"):
+            with self.subTest(key=key):
+                job = FakeJob(before=[FINAL[0]])
+                app = BatchApp(job, "sample")
+                async with app.run_test() as pilot:
+                    await until(lambda: rows(app)[:1] == [("1", "passed")])
+                    await pilot.press(key, key)
+                    await pilot.pause()
+                    self.assertTrue(job.cancel is not None and job.cancel.is_set())
+                    self.assertIsNone(app.return_code)
+                    job.gate.set()
+                    await until(lambda: app.return_code is not None)
+                self.assertIs(app.results, job.returned)
+
+    async def test_cancel_keys_flush_real_runner_summary_before_exit(self) -> None:
+        for key in ("q", "ctrl+c", "ctrl+d"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                summary = root / "summary.csv"
+                fetching, cleaned = asyncio.Event(), asyncio.Event()
+
+                class WaitingProvider:
+                    async def fetch(self, record: PaperRecord) -> FetchedPdf:
+                        fetching.set()
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            cleaned.set()
+                        raise AssertionError("fetch should have been cancelled")
+
+                async def job(sink: EventSink, cancel: asyncio.Event) -> tuple[PaperResult, ...]:
+                    return await run_batch(
+                        RECORDS,
+                        WaitingProvider(),
+                        RunOptions(root / "reports"),
+                        fan_out(sink, SummaryWriter(summary, interval=60)),
+                        cancel,
+                    )
+
+                app = BatchApp(job, "sample")
+                async with app.run_test() as pilot:
+                    await until(fetching.is_set)
+                    await pilot.press(key)
+                    await until(lambda: app.return_code is not None)
+                    self.assertTrue(cleaned.is_set())
+                    with summary.open(encoding="utf8", newline="") as stream:
+                        saved = list(csv.DictReader(stream))
+                    self.assertEqual(
+                        [row["paper_id"] for row in saved], [r.paper_id for r in RECORDS]
+                    )
+                    self.assertEqual(
+                        [row["status"] for row in saved], ["cancelled"] * len(RECORDS)
+                    )
+                    self.assertEqual(len(app.results or ()), len(RECORDS))
+                    self.assertFalse(list(root.glob(".*.tmp")))
 
     @unittest.skipIf(sys.platform == "win32", "needs POSIX signals")
     async def test_sigterm_cancels_like_quit(self) -> None:
@@ -277,6 +405,30 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_TEXTUAL, "needs textual: pip install textual")
 class EscapeTest(unittest.TestCase):
+    def test_every_display_field_neutralises_controls_and_preserves_literal_text(self) -> None:
+        controls = "".join(chr(n) for n in (
+            *range(32), *range(127, 160), 0x2028, 0x2029,
+            *range(0x202a, 0x202f), *range(0x2066, 0x206a),
+        ))
+        unsafe = "[bold]中文 " + controls
+        record = PaperRecord(
+            0, unsafe, title=unsafe, paper_type=unsafe,
+            notes=(unsafe,), source=unsafe, source_id=unsafe,
+        )
+        result = PaperResult(
+            record, message=unsafe, errors=(Finding(unsafe, unsafe),),
+            warnings=(Finding(unsafe, unsafe),),
+            pdf=FetchedPdf(Path("paper" + unsafe), unsafe),
+            report_dir=Path("report" + unsafe), report_files=(unsafe,),
+        )
+        for displayed in [cell.plain for cell in row_cells(result)] + [describe(result)]:
+            for control in controls.replace("\n", ""):
+                self.assertNotIn(control, displayed)
+        for cell in (row_cells(result)[1], row_cells(result)[3], row_cells(result)[5]):
+            self.assertNotIn("\n", cell.plain)
+            self.assertIn("[bold]中文", cell.plain)
+            self.assertFalse(cell.spans)
+
     def test_author_text_cannot_reach_the_terminal_raw(self) -> None:
         record = PaperRecord(
             index=0,

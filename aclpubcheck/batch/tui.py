@@ -45,7 +45,7 @@ def row_cells(result: PaperResult) -> tuple[Text, ...]:
         Text(str(record.index + 1)),
         Text(printable(record.paper_id)),
         Text(status.value, style=style),
-        Text(record.paper_type or ""),
+        Text(printable(record.paper_type or "")),
         Text("" if result.duration is None else f"{result.duration:.1f}s"),
         Text(printable(record.title)),
     )
@@ -83,6 +83,8 @@ class BatchApp(App[None]):
         Binding("q", "quit", "Quit"),
         # priority: the screen's copy binding would otherwise take ctrl+c while text is selected
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
+        # In raw terminal mode Ctrl-D is a key, not a stream EOF.
+        Binding("ctrl+d", "quit", "Quit", show=False, priority=True),
     ]
     CSS = """
     #header { height: auto; padding: 0 1; background: $boost; }
@@ -100,7 +102,7 @@ class BatchApp(App[None]):
     def __init__(self, job: Job, title: str) -> None:
         super().__init__()
         self.job = job
-        self.title = title
+        self.title = printable(title)
         self.results: tuple[PaperResult, ...] | None = None  # what the job returned
         self.error: BaseException | None = None  # what the job raised
         self.problems_only = False
@@ -248,14 +250,14 @@ class BatchApp(App[None]):
             stage = self._stage
         elapsed = int((self._ended or time.monotonic()) - self._started)
         parts = [
-            stage,
+            printable(stage),
             f"{elapsed // 60}:{elapsed % 60:02d}",
             f"{sum(result.status.terminal for result in papers)}/{len(papers)} done",
             status_counts(papers),
             "problems only" if self.problems_only else "",
         ]
         self.query_one("#header", Static).update(
-            f"{self.title}\n" + " | ".join(part for part in parts if part)
+            f"{printable(self.title)}\n" + " | ".join(part for part in parts if part)
         )
 
 
