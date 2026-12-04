@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import re
@@ -18,12 +19,14 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from typing import IO
+from unittest.mock import patch
 
 import yaml
 from batch_fixtures import EXPECTED, entry, write_sample
 from pdf_fixtures import REFERENCES, TEXT, write_pages, write_pdf
 
 from aclpubcheck.batch.summary import COLUMNS
+from aclpubcheck.formatchecker import main
 
 ACLPUBCHECK = str(Path(sysconfig.get_path("scripts")) / "aclpubcheck")
 OUTPUT = "aclpubcheck-batch"  # the default --output-dir, relative to the working directory
@@ -164,7 +167,7 @@ class OptionsTest(unittest.TestCase):
         self.assertEqual([row["paper_id"] for row in rows], SAMPLE_IDS)
         for row in rows:
             self.assertEqual(row["status"], EXPECTED[row["paper_id"]], row)
-            self.assertEqual(row["source"], "manifest/accepted.yml")  # the file actually read
+            self.assertEqual(row["source"], str(Path("manifest/accepted.yml")))
         self.assertFalse((self.root / OUTPUT / "summary.csv").exists())
 
     def test_temp_output_dir(self) -> None:
@@ -198,6 +201,19 @@ class OptionsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("not an interactive terminal", result.stderr)
         self.assertIn("[1/1] 1 passed", result.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows forbids control characters in file names")
+    def test_tui_fallback_neutralises_paths_and_input_errors(self) -> None:
+        manifest = self.root / "papers\x1b[31m.yml"
+        output = self.root / "out\x1b[31m"
+        for contents, code in (("[]\n", 1), ("papers: []\n", 2)):
+            with self.subTest(contents=contents):
+                manifest.write_text(contents, encoding="utf8")
+                result = aclpubcheck(self.root, "--papers-yml", str(manifest), "--tui", "-o", str(output))
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn("\x1b", result.stdout + result.stderr)
+                self.assertIn("\ufffd[31m", result.stderr)
+        self.assertTrue((output / "summary.csv").exists())  # display escaping must not change paths
 
     def test_summary_cells_cannot_start_a_formula(self) -> None:
         title = '=HYPERLINK("x")'
@@ -262,6 +278,80 @@ class UsageErrorTest(unittest.TestCase):
     def test_unparseable_papers_yml(self) -> None:
         (self.root / "papers.yml").write_text("- id: 1\n  title: [unclosed\n", encoding="utf8")
         self.assert_usage_error("cannot read papers", "--papers-yml", "papers.yml")
+
+
+class TuiFallbackTest(unittest.TestCase):
+    class Stream(io.StringIO):
+        def __init__(self, terminal: bool = True) -> None:
+            super().__init__()
+            self.terminal = terminal
+
+        def isatty(self) -> bool:
+            return self.terminal
+
+    def test_each_non_terminal_stream_uses_plain_progress_without_textual(self) -> None:
+        for redirected in ("stdin", "stdout", "stderr", "__stderr__"):
+            with self.subTest(redirected=redirected), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                manifest = root / "papers.yml"
+                manifest.write_text("[]\n", encoding="utf8")
+                streams = {name: self.Stream(name != redirected)
+                           for name in ("stdin", "stdout", "stderr", "__stderr__")}
+                with (
+                    patch.multiple(sys, **streams),
+                    patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", str(manifest),
+                                                "--tui", "-o", str(root / "out")]),
+                    patch("aclpubcheck.batch.cli.importlib.util.find_spec", return_value=None) as find,
+                ):
+                    code = main()
+                self.assertEqual(code, 1)
+                self.assertIn("not an interactive terminal", streams["stderr"].getvalue())
+                self.assertEqual(read_rows(root / "out" / "summary.csv"), [])
+                find.assert_not_called()
+
+    def test_missing_or_closed_stream_is_non_interactive(self) -> None:
+        from aclpubcheck.batch.cli import _interactive
+
+        for name in ("stdin", "stdout", "stderr", "__stderr__"):
+            for closed in (False, True):
+                with self.subTest(name=name, closed=closed):
+                    unavailable = io.StringIO() if closed else None
+                    if unavailable is not None:
+                        unavailable.close()
+                    streams = {key: self.Stream() for key in ("stdin", "stdout", "stderr", "__stderr__")}
+                    streams[name] = unavailable
+                    with patch.multiple(sys, **streams):
+                        self.assertFalse(_interactive())
+
+    def test_missing_textual_is_usage_error_before_creating_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            stderr = self.Stream()
+            with (
+                patch.multiple(sys, stdin=self.Stream(), stdout=self.Stream(),
+                               stderr=stderr, __stderr__=self.Stream()),
+                patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", "papers.yml",
+                                            "--tui", "-o", str(output)]),
+                patch("aclpubcheck.batch.cli.importlib.util.find_spec", return_value=None),
+            ):
+                code = main()
+            self.assertEqual(code, 2)
+            self.assertIn("pip install '.[tui]'", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_pipe_eof_finishes_without_waiting_for_keyboard_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "papers.yml").write_text("[]\n", encoding="utf8")
+            result = subprocess.run(
+                [ACLPUBCHECK, "--papers-yml", "papers.yml", "--tui"], cwd=root,
+                input="", capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("not an interactive terminal", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn("\x1b", result.stderr)
+            self.assertEqual(read_rows(root / OUTPUT / "summary.csv"), [])
 
 
 class StderrReader(threading.Thread):
