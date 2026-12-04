@@ -22,7 +22,7 @@ from typing import IO
 from unittest.mock import patch
 
 import yaml
-from batch_fixtures import EXPECTED, entry, write_sample
+from batch_fixtures import EXPECTED, crash_on_marker, entry, write_sample
 from pdf_fixtures import REFERENCES, TEXT, write_pages, write_pdf
 
 from aclpubcheck.batch.summary import COLUMNS
@@ -384,8 +384,109 @@ class TuiFallbackTest(unittest.TestCase):
                 with patch("aclpubcheck.batch.cli.run_batch", side_effect=ValueError("runner failed")):
                     with self.assertRaisesRegex(ValueError, "runner failed"):
                         main()
+                self.assertIs(sys.stderr, stderr)
                 with self.assertRaises(OSError):
                     main()
+                self.assertIs(sys.stderr, stderr)
+
+    def test_diagnostic_flush_failure_and_broken_pipe_preserve_real_results(self) -> None:
+        class FlushError(io.StringIO):
+            def flush(self) -> None:
+                raise OSError("diagnostic flush failed")
+
+        for mode in ("healthy", "flush-error", "broken-pipe"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_single(root)
+                if mode == "broken-pipe":
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    stream = io.TextIOWrapper(os.fdopen(writer, "wb"), encoding="utf8", line_buffering=True)
+                else:
+                    stream = FlushError() if mode == "flush-error" else io.StringIO()
+                stdout = io.StringIO()
+                try:
+                    # Repeated main calls must restore, and never close, the caller's stream.
+                    for run in range(2):
+                        output = root / str(run)
+                        with (
+                            patch.object(sys, "stderr", stream),
+                            patch.object(sys, "stdout", stdout),
+                            patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", str(root / "papers.yml"),
+                                                        "--tui", "-o", str(output)]),
+                            patch("aclpubcheck.batch.cli.importlib.util.find_spec", return_value=None) as find,
+                        ):
+                            self.assertEqual(main(), 0)
+                            self.assertIs(sys.stderr, stream)
+                            self.assertIs(sys.stdout, stdout)
+                        self.assertFalse(stream.closed)
+                        find.assert_not_called()
+                        (row,) = read_rows(output / "summary.csv")
+                        self.assertEqual((row["paper_id"], row["status"], row["details"]), ("1", "passed", ""))
+                        report = Path(row["report_dir"])
+                        self.assertEqual(json.loads((report / "errors-1.json").read_text()), {})
+                        self.assertIn("All Clear!", (report / "check.log").read_text(encoding="utf8"))
+                    self.assertEqual(stdout.getvalue(), "")
+                    if mode == "healthy":
+                        self.assertEqual(stream.getvalue().count("[1/1] 1 passed"), 2)
+                finally:
+                    try:
+                        stream.close()
+                    except OSError:  # the test owns the broken pipe, including its failed final flush
+                        pass
+
+    def test_pipe_lost_during_batch_does_not_break_replacement_workers(self) -> None:
+        from aclpubcheck.batch import runner
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "papers").mkdir()
+            for name in ("1.pdf", "crash2.pdf", "3.pdf"):
+                write_pdf(root / "papers" / name, TEXT)
+            write_manifest(root / "papers.yml", [entry(1, "1.pdf"), entry(2, "crash2.pdf"), entry(3, "3.pdf")])
+            reader, writer = os.pipe()
+            stream = io.TextIOWrapper(os.fdopen(writer, "wb"), encoding="utf8", line_buffering=True)
+
+            class LoseReader:
+                lost = False
+
+                def write(self, text: str) -> int:
+                    if "[1/3] 1 passed" in text and not self.lost:
+                        os.close(reader)  # after a real check, before later pool/retry startups
+                        self.lost = True
+                    return stream.write(text)
+
+                def __getattr__(self, name: str):
+                    return getattr(stream, name)
+
+            diagnostic = LoseReader()
+            try:
+                with (
+                    patch.object(sys, "stderr", diagnostic),
+                    patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", str(root / "papers.yml"),
+                                                "--tui", "--num_workers", "1", "-o", str(root / "out")]),
+                    patch.object(runner, "run_check", crash_on_marker),
+                    patch.object(runner, "_spawn_pool", wraps=runner._spawn_pool) as spawn,
+                ):
+                    self.assertEqual(main(), 0)
+                    self.assertIs(sys.stderr, diagnostic)
+                self.assertTrue(diagnostic.lost)
+                self.assertFalse(stream.closed)
+                self.assertGreaterEqual(spawn.call_count, 3)  # main pool, replacement, retry lane
+                rows = read_rows(root / "out" / "summary.csv")
+                self.assertEqual([row["status"] for row in rows], ["passed", "check_error", "passed"])
+                self.assertIn("crashed", rows[1]["details"])  # the injected worker crash stays a real error
+                for row in (rows[0], rows[2]):
+                    report = Path(row["report_dir"])
+                    self.assertEqual(json.loads((report / f"errors-{row['paper_id']}.json").read_text()), {})
+                    self.assertIn("All Clear!", (report / "check.log").read_text(encoding="utf8"))
+            finally:
+                if not diagnostic.lost:
+                    os.close(reader)
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
     def test_missing_textual_is_usage_error_before_creating_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

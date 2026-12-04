@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..formatchecker import CheckConfig
-from .console import ConsoleSink, print_diagnostic
+from .console import ConsoleSink, diagnostic_stderr, print_diagnostic
 from .manifest import LocalPdfProvider, ManifestError, load_papers_yml
 from .model import (
     EventSink,
@@ -215,9 +215,10 @@ def run(args: argparse.Namespace, config: CheckConfig) -> int:
 
             results = run_tui(job, title=f"aclpubcheck: {args.papers_yml}")
         else:
-            if args.tui:
-                print_diagnostic("not an interactive terminal; showing plain progress", sys.stderr)
-            results = asyncio.run(_run_plain(job, ConsoleSink()))
+            with diagnostic_stderr():
+                if args.tui:
+                    print_diagnostic("not an interactive terminal; showing plain progress", sys.stderr)
+                results = asyncio.run(_run_plain(job, ConsoleSink()))
     except ManifestError as error:
         print_diagnostic(str(error), sys.stderr)
         return EXIT_USAGE
