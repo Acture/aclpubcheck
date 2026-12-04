@@ -309,19 +309,83 @@ class TuiFallbackTest(unittest.TestCase):
                 self.assertEqual(read_rows(root / "out" / "summary.csv"), [])
                 find.assert_not_called()
 
-    def test_missing_or_closed_stream_is_non_interactive(self) -> None:
-        from aclpubcheck.batch.cli import _interactive
-
+    def test_missing_or_closed_stream_finishes_batch_without_textual(self) -> None:
         for name in ("stdin", "stdout", "stderr", "__stderr__"):
             for closed in (False, True):
-                with self.subTest(name=name, closed=closed):
+                with self.subTest(name=name, closed=closed), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    title = "Paper 中文 [bold]\x1b[31m"
+                    write_single(root, title=title)
                     unavailable = io.StringIO() if closed else None
                     if unavailable is not None:
                         unavailable.close()
                     streams = {key: self.Stream() for key in ("stdin", "stdout", "stderr", "__stderr__")}
                     streams[name] = unavailable
-                    with patch.multiple(sys, **streams):
-                        self.assertFalse(_interactive())
+                    with (
+                        patch.multiple(sys, **streams),
+                        patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", str(root / "papers.yml"),
+                                                    "--tui", "-o", str(root / "out")]),
+                        patch("aclpubcheck.batch.cli.importlib.util.find_spec", return_value=None) as find,
+                    ):
+                        code = main()
+                    self.assertEqual(code, 0)
+                    find.assert_not_called()
+                    (row,) = read_rows(root / "out" / "summary.csv")
+                    self.assertEqual((row["paper_id"], row["status"], row["title"]),
+                                     ("1", "passed", "Paper 中文 [bold]\ufffd[31m"))
+                    self.assertEqual(row["source"], str(root / "papers.yml"))
+                    snapshot = json.loads((root / "out" / "input.json").read_text(encoding="utf8"))
+                    self.assertEqual(snapshot["records"][0]["title"], title)
+                    report = Path(row["report_dir"])
+                    self.assertEqual(json.loads((report / "errors-1.json").read_text()), {})
+                    self.assertIn("All Clear!", (report / "check.log").read_text(encoding="utf8"))
+                    if name != "stderr":
+                        diagnostics = streams["stderr"].getvalue()
+                        self.assertIn("not an interactive terminal", diagnostics)
+                        self.assertIn("[1/1] 1 passed", diagnostics)
+                        self.assertIn("== finished in", diagnostics)
+                        self.assertIn(f"summary: {root / 'out' / 'summary.csv'}", diagnostics)
+                        self.assertNotIn("\x1b", diagnostics)
+                    if name != "stdout":
+                        self.assertEqual(streams["stdout"].getvalue(), "")
+
+    def test_unavailable_standard_streams_still_write_summary(self) -> None:
+        for closed in (False, True):
+            with self.subTest(closed=closed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_single(root)
+                unavailable = io.StringIO() if closed else None
+                if unavailable is not None:
+                    unavailable.close()
+                with (
+                    patch.multiple(sys, **{name: unavailable for name in ("stdin", "stdout", "stderr", "__stderr__")}),
+                    patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", str(root / "papers.yml"),
+                                                "--tui", "-o", str(root / "out")]),
+                    patch("aclpubcheck.batch.cli.importlib.util.find_spec", return_value=None) as find,
+                ):
+                    code = main()
+                self.assertEqual(code, 0)
+                self.assertEqual([row["status"] for row in read_rows(root / "out" / "summary.csv")], ["passed"])
+                find.assert_not_called()
+
+    def test_closed_stderr_does_not_hide_runner_or_summary_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_single(root)
+            stderr = io.StringIO()
+            stderr.close()
+            summary = root / "summary.csv"
+            summary.mkdir()  # the parent is writable, but replacing a directory must fail
+            with (
+                patch.object(sys, "stderr", stderr),
+                patch.object(sys, "argv", ["aclpubcheck", "--papers-yml", str(root / "papers.yml"),
+                                            "--summary", str(summary), "-o", str(root / "out")]),
+            ):
+                with patch("aclpubcheck.batch.cli.run_batch", side_effect=ValueError("runner failed")):
+                    with self.assertRaisesRegex(ValueError, "runner failed"):
+                        main()
+                with self.assertRaises(OSError):
+                    main()
 
     def test_missing_textual_is_usage_error_before_creating_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

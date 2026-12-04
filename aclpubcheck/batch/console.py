@@ -24,6 +24,16 @@ def status_counts(results: tuple[PaperResult, ...]) -> str:
     return ", ".join(f"{counts[status]} {status.value}" for status in Status if counts[status])
 
 
+def print_diagnostic(line: str, stream: TextIO | None) -> None:
+    """Best-effort diagnostics: unavailable streams must not interrupt batch work."""
+    if stream is None:  # print(file=None) would redirect diagnostics to stdout
+        return
+    try:
+        print(printable(line), file=stream, flush=True)
+    except (OSError, ValueError):  # closed, unwritable, or lost during the run
+        pass
+
+
 class ConsoleSink:
     """Prints one line per stage and per finished paper, with progress and a rough ETA."""
 
@@ -34,7 +44,7 @@ class ConsoleSink:
         self._started = time.monotonic()
 
     def _print(self, line: str) -> None:
-        print(printable(line), file=self._stream, flush=True)
+        print_diagnostic(line, self._stream)
 
     def __call__(self, event: Event) -> None:
         if isinstance(event, StageChanged):
