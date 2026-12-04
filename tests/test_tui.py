@@ -12,6 +12,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from batch_fixtures import EXPECTED, write_sample
 
@@ -35,7 +36,7 @@ from aclpubcheck.batch.summary import SummaryWriter
 HAS_TEXTUAL = importlib.util.find_spec("textual") is not None
 if HAS_TEXTUAL:
     from textual.pilot import Pilot
-    from textual.widgets import DataTable, Static
+    from textual.widgets import DataTable, Footer, Static
 
     from aclpubcheck.batch.tui import BatchApp, describe, row_cells
 
@@ -216,6 +217,8 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
                 ["passed", "check_error", "violations", "warnings", "cancelled"],
             )
             self.assertNotIn("problems only", text(app, "header"))
+            await pilot.press("q")
+            await until(lambda: app.return_code is not None)
 
     async def test_detail_panel_shows_findings_and_reports(self) -> None:
         job = FakeJob(before=FINAL)
@@ -249,6 +252,50 @@ class BatchAppTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("up")
             await pilot.pause()
             self.assertIn("message       ValueError: no text", text(app, "detail"))
+            # Exit normally so timers stop before run_test unmounts the widgets.
+            await pilot.press("q")
+            await until(lambda: app.return_code is not None)
+
+    async def test_completed_views_quit_before_slow_unmount(self) -> None:
+        header_counts: list[int] = []
+        unmount_states: list[tuple[bool, int, int]] = []
+        apps: list[BatchApp] = []
+
+        class ObservedApp(BatchApp):
+            def _show_header(self) -> None:
+                header_counts.append(len(self.query("#header")))
+                super()._show_header()
+
+        class SlowFooter(Footer):
+            async def on_unmount(self) -> None:
+                app = self.app
+                apps.append(app)
+                unmount_states.append((app._exit, len(app._timers), len(app.query("#header"))))
+                # Keep the real unmount window open across the normal one-second timer.
+                await asyncio.sleep(1.25)
+                unmount_states.append((app._exit, len(app._timers), len(app.query("#header"))))
+
+        for scenario in (
+            self.test_detail_panel_shows_findings_and_reports,
+            self.test_problem_filter,
+        ):
+            with self.subTest(scenario=scenario.__name__):
+                header_counts.clear()
+                unmount_states.clear()
+                apps.clear()
+                with mock.patch(__name__ + ".BatchApp", ObservedApp), mock.patch(
+                    "aclpubcheck.batch.tui.Footer", SlowFooter
+                ):
+                    await scenario()
+                self.assertEqual(len(apps), 1)
+                app = apps[0]
+                self.assertEqual(app.return_code, 0)
+                self.assertIs(app.results, app.job.returned)
+                self.assertFalse(app.job.cancel.is_set())  # completed q is not cancellation
+                self.assertEqual(unmount_states, [(True, 0, 0), (True, 0, 0)])
+                self.assertTrue(header_counts)
+                self.assertTrue(all(count == 1 for count in header_counts))
+                self.assertFalse(app._timers)
 
     async def test_quit_cancels_and_waits_for_the_job(self) -> None:
         job = FakeJob(before=[FINAL[0]], after=[FINAL[2]])
