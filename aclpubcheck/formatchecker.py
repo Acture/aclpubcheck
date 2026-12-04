@@ -561,6 +561,7 @@ def report_names(pdf_paths):
 
 def main() -> int | None:
     from .batch import cli as batch
+    from .batch.console import diagnostic_stderr
 
     parser = argparse.ArgumentParser()
     parser.add_argument('submission_paths', metavar='file_or_dir', nargs='*',
@@ -579,8 +580,10 @@ def main() -> int | None:
     batch.add_arguments(parser)
 
 
-    args = parser.parse_args()
-    batch.validate_mode(parser, args)
+    # A failed usage diagnostic must not replace argparse's SystemExit status.
+    with diagnostic_stderr():
+        args = parser.parse_args()
+        batch.validate_mode(parser, args)
     config = CheckConfig(bottom_check=args.disable_bottom_check, name_check=args.disable_name_check)
     if batch.is_batch(args):
         return batch.run(args, config)

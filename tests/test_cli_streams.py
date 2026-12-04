@@ -118,13 +118,15 @@ class ActualCliStreamsTest(unittest.TestCase):
         for entrypoint in ENTRYPOINTS:
             for mode in ("healthy", "broken"):
                 for case, expected in (("valid", 0), ("empty", 1), ("manifest-error", 2),
-                                       ("workers-error", 2), ("parser-error", 2)):
+                                       ("workers-error", 2), ("parser-error", 2), ("mode-error", 2)):
                     with self.subTest(entrypoint=entrypoint, mode=mode, case=case), tempfile.TemporaryDirectory() as directory:
                         root = Path(directory)
                         write_single(root)
                         if case in ("empty", "manifest-error"):
                             (root / "papers.yml").write_text("[]\n" if case == "empty" else "papers: []\n", encoding="utf8")
-                        extra = ("--num_workers", "0") if case == "workers-error" else ("--unknown-option",) if case == "parser-error" else ()
+                        extra = {"workers-error": ("--num_workers", "0"),
+                                 "parser-error": ("--unknown-option",),
+                                 "mode-error": ("unexpected.pdf",)}.get(case, ())
                         code, diagnostics = self.run_cli(entrypoint, root, mode, extra=extra)
                         self.assertEqual(code, expected, diagnostics.decode("utf8", errors="replace"))
                         summary = root / "out" / "summary.csv"

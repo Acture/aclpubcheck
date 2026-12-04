@@ -368,6 +368,32 @@ class TuiFallbackTest(unittest.TestCase):
                 self.assertEqual([row["status"] for row in read_rows(root / "out" / "summary.csv")], ["passed"])
                 find.assert_not_called()
 
+    def test_usage_errors_restore_unavailable_caller_streams(self) -> None:
+        class WriteError(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError("diagnostic write failed")
+
+        for mode in ("healthy", "missing", "closed", "write-error"):
+            for args in (("--unknown-option",), ("--papers-yml", "unused.yml", "unexpected.pdf")):
+                with self.subTest(mode=mode, args=args):
+                    stderr = None if mode == "missing" else WriteError() if mode == "write-error" else io.StringIO()
+                    if mode == "closed":
+                        stderr.close()
+                    stdout = io.StringIO()
+                    with patch.object(sys, "stderr", stderr), patch.object(sys, "stdout", stdout), \
+                         patch.object(sys, "argv", ["aclpubcheck", *args]):
+                        for _ in range(2):
+                            with self.assertRaises(SystemExit) as caught:
+                                main()
+                            self.assertEqual(caught.exception.code, 2)
+                            self.assertIs(sys.stderr, stderr)
+                    self.assertEqual(stdout.getvalue(), "")
+                    if stderr is not None and mode != "closed":
+                        self.assertFalse(stderr.closed)
+                    if mode == "healthy":
+                        self.assertIn("usage:", stderr.getvalue())
+                        self.assertIn("error:", stderr.getvalue())
+
     def test_closed_stderr_does_not_hide_runner_or_summary_errors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
